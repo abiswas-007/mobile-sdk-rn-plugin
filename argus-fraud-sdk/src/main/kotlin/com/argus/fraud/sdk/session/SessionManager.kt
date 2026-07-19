@@ -26,6 +26,10 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Manages the lifecycle of a fraud detection session and orchestrates event building,
@@ -61,9 +65,18 @@ internal class SessionManager(
     var sessionStartTime: Long = 0L
         private set
 
-    private var currentCustomerIdHash: String? = null
+    private var currentCustomerId: String? = null
     private var backgroundTransitions: Int = 0
     private var periodicFlushJob: Job? = null
+    private var heartbeatJob: Job? = null
+
+    // Sequence tracking (v2)
+    private val sequenceNumber = AtomicInteger(0)
+    private val lastEventType = AtomicReference<String?>(null)
+    private val lastEventTimeMs = AtomicLong(0L)
+
+    // Pre-auth flag (v2): true until identifyCustomer() is called
+    private val customerIdentified = AtomicBoolean(false)
 
     private val deviceCollector = DeviceCollector(context)
     private val networkCollector = NetworkCollector(context)
@@ -80,13 +93,10 @@ internal class SessionManager(
     // =====================================================================================
 
     /**
-     * Starts a new session. If a session is already active, it is ended first.
-     *
-     * @param customerIdHash Optional SHA-256 hash of the customer identifier. If provided,
-     *                       it is included in every event for server-side correlation.
+     * Starts a new session. Identity is set separately via [identifyCustomer].
      * @return The new session ID (UUID v4).
      */
-    suspend fun startSession(customerIdHash: String? = null): String {
+    suspend fun startSession(scope: CoroutineScope): String {
         if (currentSessionId != null) {
             ArgusLogger.w(TAG, "startSession called while session active — ending previous session")
             endSession()
@@ -95,15 +105,47 @@ internal class SessionManager(
         val sessionId = UUID.randomUUID().toString()
         currentSessionId = sessionId
         sessionStartTime = System.currentTimeMillis()
-        currentCustomerIdHash = customerIdHash
+        currentCustomerId = null
+        customerIdentified.set(false)
+        sequenceNumber.set(0)
+        lastEventType.set(null)
+        lastEventTimeMs.set(0L)
         backgroundTransitions = 0
 
         behaviorTracker.setSessionStartTime(sessionStartTime)
         behaviorTracker.setBackgroundTransitions(0)
 
         ArgusLogger.i(TAG, "Session started: ${ArgusLogger.correlationToken(sessionId)}")
-        trackEvent(EventType.SESSION_START, customerIdHash)
+        trackEvent(EventType.SESSION_START.value, metadata = null, authContext = null, screenName = null, isHeartbeat = false, scope = scope)
+        startHeartbeat(scope)
         return sessionId
+    }
+
+    /** Sets the customer identity for all subsequent events in this session. */
+    fun identifyCustomer(rawId: String) {
+        currentCustomerId = rawId
+        customerIdentified.set(true)
+        ArgusLogger.i(TAG, "Customer identified")
+    }
+
+    /** Clears customer identity and resets sequence counter for the current session. */
+    fun resetCustomer() {
+        currentCustomerId = null
+        customerIdentified.set(false)
+        sequenceNumber.set(0)
+        lastEventType.set(null)
+        lastEventTimeMs.set(0L)
+        ArgusLogger.i(TAG, "Customer reset")
+    }
+
+    private fun startHeartbeat(scope: CoroutineScope) {
+        heartbeatJob?.cancel()
+        heartbeatJob = scope.launch {
+            while (isActive) {
+                delay(30_000L)
+                trackEvent("heartbeat", metadata = null, authContext = null, screenName = null, isHeartbeat = true, scope = scope)
+            }
+        }
     }
 
     /**
@@ -116,16 +158,22 @@ internal class SessionManager(
             return
         }
 
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+
         ArgusLogger.i(TAG, "Ending session: ${ArgusLogger.correlationToken(sessionId)}")
-        trackEvent(EventType.SESSION_END, currentCustomerIdHash)
+        trackEvent(EventType.SESSION_END.value, metadata = null, authContext = null, screenName = null, isHeartbeat = false, scope = null)
 
         currentSessionId = null
         sessionStartTime = 0L
-        currentCustomerIdHash = null
+        currentCustomerId = null
+        customerIdentified.set(false)
+        sequenceNumber.set(0)
+        lastEventType.set(null)
+        lastEventTimeMs.set(0L)
         backgroundTransitions = 0
         behaviorTracker.reset()
 
-        // Flush remaining events
         flush()
         ArgusLogger.i(TAG, "Session ended and queue flushed")
     }
@@ -156,25 +204,19 @@ internal class SessionManager(
     // =====================================================================================
 
     /**
-     * Builds a fully-populated [ArgusEvent] and enqueues it for delivery.
-     *
-     * Collects device, network, security, and behavior signals for every event. While this
-     * adds latency to individual event building, it ensures signals reflect the exact device
-     * state at the time of the event (not a stale snapshot).
-     *
-     * @param eventType       The type of event to record.
-     * @param customerIdHash  SHA-256 hash of the customer ID (overrides session-level hash).
-     * @param authContext     Optional authentication context (for login/auth events).
-     * @param screenName      Optional screen name override (recorded in behavior signal).
+     * Generic event builder. eventType is a free-form string in v2.
+     * Call [track] from external code; this is the shared implementation.
      */
     suspend fun trackEvent(
-        eventType: EventType,
-        customerIdHash: String? = null,
-        authContext: AuthContext? = null,
-        screenName: String? = null
+        eventType: String,
+        metadata: Map<String, String>?,
+        authContext: AuthContext?,
+        screenName: String?,
+        isHeartbeat: Boolean,
+        scope: CoroutineScope?
     ) {
         val sessionId = currentSessionId
-        if (sessionId == null && eventType != EventType.SESSION_START) {
+        if (sessionId == null && eventType != EventType.SESSION_START.value) {
             ArgusLogger.w(TAG, "trackEvent called with no active session for event type: $eventType")
             return
         }
@@ -195,21 +237,35 @@ internal class SessionManager(
 
             val eventId = UUID.randomUUID().toString()
             val timestamp = isoFormatter.format(Instant.now())
-            val effectiveCustomerIdHash = customerIdHash ?: currentCustomerIdHash
+
+            // Sequence tracking
+            val seq = sequenceNumber.incrementAndGet()
+            val now = System.currentTimeMillis()
+            val prevTimeMs = lastEventTimeMs.get()
+            val timeSinceLast = if (prevTimeMs > 0L) now - prevTimeMs else null
+            val prevType = lastEventType.get()
+            lastEventType.set(eventType)
+            lastEventTimeMs.set(now)
 
             val event = ArgusEvent(
                 eventId = eventId,
                 timestamp = timestamp,
                 bankId = config.bankId,
                 sessionId = effectiveSessionId,
-                customerIdHash = effectiveCustomerIdHash,
+                customerIdHash = currentCustomerId,
                 eventType = eventType,
                 device = deviceSignal,
                 network = networkSignal,
                 location = locationCollector?.collect(),
                 risk = riskSignal,
                 behavior = behaviorSignal,
-                auth = authContext
+                auth = authContext,
+                metadata = metadata,
+                sequenceNumber = seq,
+                timeSinceLastEventMs = timeSinceLast,
+                previousEventType = prevType,
+                isPreAuth = !customerIdentified.get(),
+                isHeartbeat = isHeartbeat
             )
 
             queue.enqueue(event)
@@ -218,6 +274,11 @@ internal class SessionManager(
         } catch (e: Exception) {
             ArgusLogger.e(TAG, "Failed to build/enqueue event: $eventType", e)
         }
+    }
+
+    /** Public generic track entry point (v2). */
+    suspend fun track(eventType: String, metadata: Map<String, String>?, scope: CoroutineScope) {
+        trackEvent(eventType, metadata, authContext = null, screenName = null, isHeartbeat = false, scope = scope)
     }
 
     // =====================================================================================
@@ -317,6 +378,11 @@ internal class SessionManager(
             }
             ArgusLogger.i(TAG, "Periodic flush coroutine ended")
         }
+    }
+
+    fun stopHeartbeat() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
     }
 
     /**

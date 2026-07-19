@@ -140,10 +140,11 @@ data class AuthContext(
 )
 
 /**
- * Top-level event envelope matching the Argus event schema v1.
+ * Top-level event envelope matching the Argus event schema v2.
  *
- * All fields present in the schema are included. Optional signals (location, auth)
- * are nullable and omitted from JSON when null via encodeDefaults=false configuration.
+ * eventType is now a free-form String — SDK v2 accepts any value from track().
+ * sequence_number, time_since_last_event_ms, previous_event_type, is_pre_auth,
+ * is_heartbeat and metadata are new in v2.
  */
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
@@ -151,15 +152,21 @@ data class ArgusEvent(
     @SerialName("event_id")         val eventId: String,
     @SerialName("timestamp")        val timestamp: String,
     @SerialName("sdk_version")
-    @EncodeDefault                  val sdkVersion: String = "1.0.0",
+    @EncodeDefault                  val sdkVersion: String = "2.0.0",
     @SerialName("bank_id")          val bankId: String,
     @SerialName("session_id")       val sessionId: String,
     @SerialName("customer_id")      val customerIdHash: String? = null,
-    @SerialName("event_type")       val eventType: EventType,
+    @SerialName("event_type")       val eventType: String,
     @SerialName("device")           val device: DeviceSignal,
     @SerialName("network")          val network: NetworkSignal,
     @SerialName("location")         val location: LocationSignal? = null,
     @SerialName("risk")             val risk: RiskSignal,
     @SerialName("behavior")         val behavior: BehaviorSignal,
-    @SerialName("auth")             val auth: AuthContext? = null
+    @SerialName("auth")             val auth: AuthContext? = null,
+    @SerialName("metadata")         val metadata: Map<String, String>? = null,
+    @SerialName("sequence_number")  val sequenceNumber: Int? = null,
+    @SerialName("time_since_last_event_ms") val timeSinceLastEventMs: Long? = null,
+    @SerialName("previous_event_type")      val previousEventType: String? = null,
+    @SerialName("is_pre_auth")      val isPreAuth: Boolean = false,
+    @SerialName("is_heartbeat")     val isHeartbeat: Boolean = false
 )

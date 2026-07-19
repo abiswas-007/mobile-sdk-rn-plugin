@@ -5,7 +5,6 @@ import android.content.Context
 import com.argus.fraud.sdk.collectors.BehaviorTracker
 import com.argus.fraud.sdk.config.ArgusConfig
 import com.argus.fraud.sdk.logging.ArgusLogger
-import com.argus.fraud.sdk.models.AuthContext
 import com.argus.fraud.sdk.models.EventType
 import com.argus.fraud.sdk.network.ArgusApiClient
 import com.argus.fraud.sdk.network.EventQueue
@@ -143,18 +142,13 @@ object ArgusSDK {
 
     /**
      * Starts a new fraud detection session.
-     *
-     * If a session is already active, it is automatically ended first.
-     *
-     * @param customerIdHash SHA-256 hex hash of the customer/user identifier.
-     *                       Optional but strongly recommended for server-side correlation.
-     *                       Never pass a raw customer ID; hash it first.
+     * Customer identity is set separately via [identifyCustomer].
      * @return The new session ID (UUID v4) for host-app reference.
      */
-    suspend fun startSession(customerIdHash: String? = null): String {
+    suspend fun startSession(): String {
         checkInitialized()
         ArgusLogger.i(TAG, "startSession called")
-        return _sessionManager.startSession(customerIdHash)
+        return _sessionManager.startSession(_scope)
     }
 
     /**
@@ -189,54 +183,70 @@ object ArgusSDK {
     }
 
     // =====================================================================================
-    // Event tracking
+    // Customer identity (v2)
     // =====================================================================================
 
     /**
-     * Tracks a login attempt result.
-     *
-     * Emits [EventType.LOGIN_SUCCESS] or [EventType.LOGIN_FAILURE] based on [success].
-     *
-     * @param success        Whether the login succeeded.
-     * @param authMethod     The authentication method used: "biometric", "password", "otp",
-     *                       "pin", "pattern", or "none". Defaults to "none".
-     * @param failedAttempts Number of failed attempts before this call (0 on first attempt).
+     * Sets the customer identity for all subsequent events in this session.
+     * Call after the user successfully authenticates. Clears the is_pre_auth flag.
+     * @param rawId The plaintext customer identifier (e.g. user ID from your auth system).
      */
-    suspend fun trackLogin(
-        success: Boolean,
-        authMethod: String? = null,
-        failedAttempts: Int = 0
-    ) {
+    fun identifyCustomer(rawId: String) {
         checkInitialized()
-        val eventType = if (success) EventType.LOGIN_SUCCESS else EventType.LOGIN_FAILURE
-        ArgusLogger.i(TAG, "trackLogin: success=$success, method=${authMethod ?: "none"}")
-
-        val authContext = buildAuthContext(authMethod, failedAttempts)
-        _sessionManager.trackEvent(eventType, authContext = authContext)
+        ArgusLogger.i(TAG, "identifyCustomer called")
+        _sessionManager.identifyCustomer(rawId)
     }
 
     /**
-     * Tracks a transaction event.
-     *
-     * @param initiated true = TRANSACTION_INITIATED, false = TRANSACTION_CONFIRMED.
+     * Clears the current customer identity and resets the sequence counter.
+     * Call on logout or when the user context changes within a session.
      */
-    suspend fun trackTransaction(initiated: Boolean) {
+    fun resetCustomer() {
         checkInitialized()
-        val eventType = if (initiated) EventType.TRANSACTION_INITIATED else EventType.TRANSACTION_CONFIRMED
-        ArgusLogger.i(TAG, "trackTransaction: initiated=$initiated")
-        _sessionManager.trackEvent(eventType)
+        ArgusLogger.i(TAG, "resetCustomer called")
+        _sessionManager.resetCustomer()
     }
 
+    // =====================================================================================
+    // Event tracking (v2)
+    // =====================================================================================
+
     /**
-     * Tracks navigation to a new screen.
+     * Tracks any app event with an optional metadata map.
      *
-     * @param screenName A non-PII identifier for the screen (e.g., "LoginScreen", "DashboardScreen").
+     * Replace old rigid methods with this:
+     *   trackLogin(true, "biometric")  →  track("login_success", mapOf("auth_method" to "biometric"))
+     *   trackTransaction(true)         →  track("transaction_initiated")
+     *   trackScreenChange("Home")      →  track("screen_change", mapOf("screen" to "Home"))
+     *
+     * @param event    Free-form event name. Can be any string.
+     * @param metadata Optional key-value pairs providing app context (non-PII only).
      */
-    suspend fun trackScreenChange(screenName: String) {
+    suspend fun track(event: String, metadata: Map<String, String>? = null) {
         checkInitialized()
-        ArgusLogger.d(TAG, "trackScreenChange: $screenName")
-        _sessionManager.trackEvent(EventType.SCREEN_CHANGE, screenName = screenName)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.KITKAT) {
+            // PII guard: warn in debug builds if metadata looks like it contains sensitive data
+            if (com.argus.fraud.sdk.BuildConfig.DEBUG) {
+                warnIfPiiInMetadata(metadata)
+            }
+        }
+        ArgusLogger.d(TAG, "track: $event")
+        _sessionManager.track(event, metadata, _scope)
     }
+
+    // ── REMOVED in v2.0.0 ────────────────────────────────────────────────────────────────
+    // trackLogin(), trackTransaction(), trackScreenChange() are replaced by track().
+    //
+    // Use track() instead:
+    //   trackLogin(true, "biometric", 0)   →  track("login_success", mapOf("auth_method" to "biometric"))
+    //   trackTransaction(true)             →  track("transaction_initiated")
+    //   trackScreenChange("Home")          →  track("screen_change", mapOf("screen" to "Home"))
+    //
+    // @Deprecated — kept for reference only, NOT compiled:
+    //
+    // suspend fun trackLogin(success: Boolean, authMethod: String? = null, failedAttempts: Int = 0) { ... }
+    // suspend fun trackTransaction(initiated: Boolean) { ... }
+    // suspend fun trackScreenChange(screenName: String) { ... }
 
     /**
      * Immediately flushes all pending events to the API.
@@ -260,6 +270,7 @@ object ArgusSDK {
         if (initialized) {
             try {
                 _sessionManager.stopPeriodicFlush()
+                _sessionManager.stopHeartbeat()
                 _scope.cancel()
             } catch (e: Exception) {
                 ArgusLogger.d(TAG, "Exception during reset cleanup: ${e.javaClass.simpleName}")
@@ -279,47 +290,18 @@ object ArgusSDK {
         }
     }
 
-    private fun buildAuthContext(
-        authMethod: String?,
-        failedAttempts: Int
-    ): AuthContext {
-        val normalizedMethod = when (authMethod?.lowercase()) {
-            "biometric"  -> "biometric"
-            "password"   -> "password"
-            "otp"        -> "otp"
-            "pin"        -> "pin"
-            "pattern"    -> "pattern"
-            else         -> "none"
-        }
+    private val PII_PATTERNS = listOf(
+        Regex("[A-Z]{2}\\d{2}[A-Z0-9]{4}\\d{7,}"),                      // IBAN
+        Regex("\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}"),         // Card number
+        Regex("\\b\\d{6,8}\\b")                                           // OTP
+    )
 
-        // Biometric availability is a device-level query; we use a best-effort approach
-        val (biometricAvailable, biometricEnrolled) = checkBiometricStatus()
-
-        return AuthContext(
-            authMethod = normalizedMethod,
-            biometricAvailable = biometricAvailable,
-            biometricEnrolled = biometricEnrolled,
-            failedAttemptsBeforeSuccess = failedAttempts,
-            timeToAuthMs = 0L // Populated by host app if needed via custom AuthContext
-        )
-    }
-
-    /**
-     * Returns (biometricAvailable, biometricEnrolled) using BiometricManager if available,
-     * falling back to FingerprintManager on older APIs.
-     *
-     * This is best-effort; both are false if the check cannot be performed.
-     */
-    private fun checkBiometricStatus(): Pair<Boolean, Boolean> {
-        return try {
-            if (!initialized) return Pair(false, false)
-            // We need a context to check biometric status, but ArgusSDK doesn't hold a reference.
-            // The check is deferred to the collector layer; return sensible defaults here.
-            // The host app may pass an AuthContext directly for precise values.
-            Pair(false, false)
-        } catch (e: Exception) {
-            ArgusLogger.d(TAG, "Biometric status check failed: ${e.javaClass.simpleName}")
-            Pair(false, false)
+    private fun warnIfPiiInMetadata(metadata: Map<String, String>?) {
+        metadata?.forEach { (key, value) ->
+            if (PII_PATTERNS.any { it.containsMatchIn(value) }) {
+                ArgusLogger.w(TAG, "⚠ Possible PII in metadata key '$key' — never pass raw IBANs, card numbers or OTPs")
+            }
         }
     }
+
 }

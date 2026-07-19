@@ -3,7 +3,6 @@ plugins {
     id("com.android.library")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.serialization")
-    id("maven-publish")
 }
 
 group = "com.argus.fraud"
@@ -77,17 +76,4 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.mockito.kotlin:mockito-kotlin:5.2.1")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3")
-}
-
-afterEvaluate {
-    publishing {
-        publications {
-            create<MavenPublication>("release") {
-                from(components["release"])
-                groupId   = "com.github.abiswas-007"
-                artifactId = "mobile-sdk-rn-plugin"
-                version   = "1.0.0"
-            }
-        }
-    }
 }
