@@ -5,7 +5,7 @@ import android.content.Context
 import com.argus.fraud.sdk.collectors.BehaviorTracker
 import com.argus.fraud.sdk.config.ArgusConfig
 import com.argus.fraud.sdk.logging.ArgusLogger
-import com.argus.fraud.sdk.models.EventType
+
 import com.argus.fraud.sdk.network.ArgusApiClient
 import com.argus.fraud.sdk.network.EventQueue
 import com.argus.fraud.sdk.security.CryptoManager

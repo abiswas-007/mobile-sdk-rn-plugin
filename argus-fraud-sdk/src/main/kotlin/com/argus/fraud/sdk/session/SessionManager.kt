@@ -11,7 +11,7 @@ import com.argus.fraud.sdk.config.ArgusConfig
 import com.argus.fraud.sdk.logging.ArgusLogger
 import com.argus.fraud.sdk.models.ArgusEvent
 import com.argus.fraud.sdk.models.AuthContext
-import com.argus.fraud.sdk.models.EventType
+
 import com.argus.fraud.sdk.network.ArgusApiClient
 import com.argus.fraud.sdk.network.ClientException
 import com.argus.fraud.sdk.network.EventQueue
@@ -116,7 +116,7 @@ internal class SessionManager(
         behaviorTracker.setBackgroundTransitions(0)
 
         ArgusLogger.i(TAG, "Session started: ${ArgusLogger.correlationToken(sessionId)}")
-        trackEvent(EventType.SESSION_START.value, metadata = null, authContext = null, screenName = null, isHeartbeat = false, scope = scope)
+        trackEvent("session_start", metadata = null, authContext = null, screenName = null, isHeartbeat = false, scope = scope)
         startHeartbeat(scope)
         return sessionId
     }
@@ -162,7 +162,7 @@ internal class SessionManager(
         heartbeatJob = null
 
         ArgusLogger.i(TAG, "Ending session: ${ArgusLogger.correlationToken(sessionId)}")
-        trackEvent(EventType.SESSION_END.value, metadata = null, authContext = null, screenName = null, isHeartbeat = false, scope = null)
+        trackEvent("session_end", metadata = null, authContext = null, screenName = null, isHeartbeat = false, scope = null)
 
         currentSessionId = null
         sessionStartTime = 0L
@@ -216,7 +216,7 @@ internal class SessionManager(
         scope: CoroutineScope?
     ) {
         val sessionId = currentSessionId
-        if (sessionId == null && eventType != EventType.SESSION_START.value) {
+        if (sessionId == null && eventType != "session_start") {
             ArgusLogger.w(TAG, "trackEvent called with no active session for event type: $eventType")
             return
         }
